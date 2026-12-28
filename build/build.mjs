@@ -104,9 +104,259 @@ function generateEntry(sources) {
 
   return `import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import fastify from 'fastify';
 ${imports.join('\n')}
+
+function createSandboxHeaders(init) {
+  const map = new Map();
+  const set = (key, value) => {
+    const k = String(key || '').toLowerCase();
+    if (!k) return;
+    if (Array.isArray(value)) {
+      map.set(k, value.map((v) => String(v)));
+    } else if (value !== undefined && value !== null) {
+      map.set(k, [String(value)]);
+    }
+  };
+  if (init) {
+    if (typeof init.forEach === 'function' && !(init instanceof Map)) {
+      init.forEach((v, k) => set(k, v));
+    } else if (Array.isArray(init)) {
+      for (const pair of init) if (Array.isArray(pair) && pair.length >= 2) set(pair[0], pair[1]);
+    } else if (typeof init === 'object') {
+      for (const [k, v] of Object.entries(init)) set(k, v);
+    }
+  }
+  return {
+    get(name) {
+      const vals = map.get(String(name || '').toLowerCase());
+      return vals && vals.length ? vals.join(', ') : null;
+    },
+    getSetCookie() {
+      const vals = map.get('set-cookie');
+      return vals ? [...vals] : [];
+    },
+    has(name) {
+      return map.has(String(name || '').toLowerCase());
+    },
+    set(name, value) {
+      set(name, value);
+    },
+    delete(name) {
+      map.delete(String(name || '').toLowerCase());
+    },
+    forEach(cb) {
+      for (const [k, vals] of map.entries()) cb(vals.join(', '), k, this);
+    },
+    entries() {
+      return Array.from(map.entries(), ([k, vals]) => [k, vals.join(', ')])[Symbol.iterator]();
+    },
+    [Symbol.iterator]() {
+      return this.entries();
+    },
+  };
+}
+
+function installFetchPolyfill() {
+  if (typeof globalThis.Headers !== 'function') {
+    globalThis.Headers = function Headers(init) {
+      return createSandboxHeaders(init);
+    };
+  }
+  if (typeof globalThis.fetch === 'function') return;
+
+  const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
+
+  const toPlainHeaders = (headersInit) => {
+    const out = {};
+    if (!headersInit) return out;
+    if (typeof headersInit.forEach === 'function') {
+      headersInit.forEach((v, k) => {
+        out[String(k)] = String(v);
+      });
+    } else if (Array.isArray(headersInit)) {
+      for (const pair of headersInit) {
+        if (Array.isArray(pair) && pair.length >= 2) out[String(pair[0])] = String(pair[1]);
+      }
+    } else if (typeof headersInit === 'object') {
+      for (const [k, v] of Object.entries(headersInit)) {
+        if (v !== undefined && v !== null) out[k] = String(v);
+      }
+    }
+    return out;
+  };
+
+  const normalizeBody = (body) => {
+    if (body === undefined || body === null) return null;
+    if (typeof body === 'string') return Buffer.from(body, 'utf8');
+    if (Buffer.isBuffer(body)) return body;
+    if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+    if (body instanceof ArrayBuffer) return Buffer.from(body);
+    if (typeof URLSearchParams === 'function' && body instanceof URLSearchParams) {
+      return Buffer.from(body.toString(), 'utf8');
+    }
+    return Buffer.from(String(body), 'utf8');
+  };
+
+  const decompressBuffer = (buf, encoding) => {
+    const enc = String(encoding || '').toLowerCase().trim();
+    if (!buf.length || !enc || enc === 'identity') return buf;
+    try {
+      if (enc.includes('br') && typeof zlib.brotliDecompressSync === 'function') {
+        return zlib.brotliDecompressSync(buf);
+      }
+      if (enc.includes('gzip') || enc.includes('x-gzip')) {
+        return zlib.gunzipSync(buf);
+      }
+      if (enc.includes('deflate')) {
+        try {
+          return zlib.inflateSync(buf);
+        } catch {
+          return zlib.inflateRawSync(buf);
+        }
+      }
+    } catch {}
+    return buf;
+  };
+
+  const doRequest = (targetUrl, options = {}, redirectCount = 0) =>
+    new Promise((resolve, reject) => {
+      let parsed;
+      try {
+        parsed = targetUrl instanceof URL ? targetUrl : new URL(String(targetUrl));
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      if (!['http:', 'https:'].includes(parsed.protocol)) {
+        reject(new Error('Unsupported protocol: ' + parsed.protocol));
+        return;
+      }
+      const method = String(options.method || 'GET').toUpperCase();
+      const headers = toPlainHeaders(options.headers);
+      const bodyBuf = method === 'GET' || method === 'HEAD' ? null : normalizeBody(options.body);
+      if (bodyBuf && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')) {
+        headers['Content-Length'] = String(bodyBuf.length);
+      }
+      if (!Object.keys(headers).some((k) => k.toLowerCase() === 'accept-encoding')) {
+        headers['Accept-Encoding'] = 'gzip, deflate, br';
+      }
+
+      const signal = options.signal;
+      if (signal && signal.aborted) {
+        reject(signal.reason || new Error('The operation was aborted'));
+        return;
+      }
+
+      const mod = parsed.protocol === 'https:' ? https : http;
+      let settled = false;
+      let req = null;
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        if (req) req.destroy();
+        reject((signal && signal.reason) || new Error('The operation was aborted'));
+      };
+      const cleanup = () => {
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      req = mod.request(
+        parsed,
+        { method, headers },
+        (res) => {
+          const status = res.statusCode || 0;
+          const location = res.headers.location;
+          const redirectMode = options.redirect || 'follow';
+          if (location && REDIRECT_STATUS.has(status) && redirectMode !== 'manual') {
+            res.resume();
+            cleanup();
+            if (redirectCount >= 10) {
+              settled = true;
+              reject(new Error('Too many redirects'));
+              return;
+            }
+            const nextUrl = new URL(location, parsed);
+            const nextOpts = { ...options };
+            if (status === 303 || ((status === 301 || status === 302) && method === 'POST')) {
+              nextOpts.method = 'GET';
+              delete nextOpts.body;
+            }
+            settled = true;
+            doRequest(nextUrl, nextOpts, redirectCount + 1).then(resolve, reject);
+            return;
+          }
+
+          const chunks = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('error', (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+          });
+          res.on('end', () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            const rawBuf = Buffer.concat(chunks);
+            const dataBuf = decompressBuffer(rawBuf, res.headers['content-encoding']);
+            const respHeaders = createSandboxHeaders(res.headers);
+            let used = false;
+            const consume = () => {
+              if (used) throw new TypeError('Body has already been consumed.');
+              used = true;
+              return dataBuf;
+            };
+            resolve({
+              ok: status >= 200 && status < 300,
+              status,
+              statusText: res.statusMessage || '',
+              url: parsed.toString(),
+              redirected: redirectCount > 0,
+              headers: respHeaders,
+              async arrayBuffer() {
+                const b = consume();
+                return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+              },
+              async text() {
+                return consume().toString('utf8');
+              },
+              async json() {
+                return JSON.parse(consume().toString('utf8'));
+              },
+            });
+          });
+        }
+      );
+
+      req.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      });
+
+      if (bodyBuf) req.write(bodyBuf);
+      req.end();
+    });
+
+  globalThis.fetch = (input, init) => {
+    const url = input && typeof input === 'object' && !(input instanceof URL) && input.url ? input.url : input;
+    return doRequest(url, init);
+  };
+}
+
+installFetchPolyfill();
 
 const SPIDERS = [${list}];
 const SPIDER_PREFIX = '/spider';
