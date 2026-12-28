@@ -168,7 +168,7 @@ async function search(inReq) {
 }
 
 export default {
-    meta: { key: 'lmm', name: '路漫漫', type: 3 },
+    meta: { key: 'lmm', name: '[漫]路漫漫', type: 3 },
     api: async (fastify) => {
         fastify.post('/init', init);
         fastify.post('/home', home);

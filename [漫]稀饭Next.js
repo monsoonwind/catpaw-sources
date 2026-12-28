@@ -522,7 +522,7 @@ async function search(inReq) {
 }
 
 export default {
-    meta: { key: 'xifan_next', name: '稀饭Next', type: 3 },
+    meta: { key: 'xifan_next', name: '[漫]稀饭Next', type: 3 },
     api: async (fastify) => {
         fastify.post('/init', init);
         fastify.post('/home', home);

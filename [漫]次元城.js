@@ -209,7 +209,7 @@ async function search(inReq) {
 }
 
 export default {
-    meta: { key: 'cycity', name: '次元城', type: 3 },
+    meta: { key: 'cycity', name: '[漫]次元城', type: 3 },
     api: async (fastify) => {
         fastify.post('/init', init);
         fastify.post('/home', home);

@@ -603,7 +603,7 @@ async function search(inReq) {
 }
 
 export default {
-    meta: { key: 'mino', name: 'MINO影视', type: 3 },
+    meta: { key: 'mino', name: '[优]MINO影视', type: 3 },
     api: async (fastify) => {
         fastify.post('/init', init);
         fastify.post('/home', home);

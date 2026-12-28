@@ -47,17 +47,22 @@ function readField(block, field) {
 }
 
 function extractMeta(text) {
-  const matches = [...text.matchAll(/\bmeta\s*:\s*\{([\s\S]*?)\}/g)];
+  const matches = [...text.matchAll(/\bmeta\s*[:=]\s*\{([\s\S]*?)\}/g)];
   for (let i = matches.length - 1; i >= 0; i -= 1) {
     const block = matches[i][1];
-    const key = String(readField(block, 'key') || '').trim();
+    let key = String(readField(block, 'key') || '').trim();
     const name = String(readField(block, 'name') || '').trim();
     const type = String(readField(block, 'type') || '').trim();
+    if (key && /^[A-Za-z_$][\w$]*$/.test(key)) {
+      const varMatch = new RegExp(`\\b(?:const|let|var)\\s+${key}\\s*=\\s*["'\`]([^"'\`]+)["'\`]`).exec(text);
+      if (varMatch) key = varMatch[1].trim();
+    }
     if (key && name) {
-      return { key, name, type: type || '3' };
+      const format = Number(type) === 4 || /module\.exports\s*=\s*async/.test(text) ? 't4' : 'catpaw';
+      return { key, name, type: type || '3', format };
     }
   }
-  return { key: '', name: '', type: '' };
+  return { key: '', name: '', type: '', format: 'catpaw' };
 }
 
 function scanSources() {
@@ -91,16 +96,18 @@ function scanSources() {
     }
     seenKeys.add(meta.key);
     const revision = crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 16);
-    sources.push({ key: meta.key, type, name: meta.name, filename: fileName, revision });
+    sources.push({ key: meta.key, type, name: meta.name, filename: fileName, revision, format: meta.format });
   }
   return sources;
 }
 
 function generateEntry(sources) {
   const imports = sources.map(
-    (s, i) => `import spider_${i} from ${JSON.stringify(`../${s.filename}`)};`
+    (s, i) => `import rawSpider_${i} from ${JSON.stringify(`../${s.filename}`)};`
   );
-  const list = sources.map((_, i) => `spider_${i}`).join(', ');
+  const registrations = sources.map(
+    (s, i) => `  { entry: rawSpider_${i}, fallback: ${JSON.stringify({ key: s.key, name: s.name, type: s.type, format: s.format })} }`
+  );
 
   return `import fs from 'node:fs';
 import http from 'node:http';
@@ -358,9 +365,12 @@ function installFetchPolyfill() {
 
 installFetchPolyfill();
 
-const SPIDERS = [${list}];
+const RAW_SPIDERS = [
+${registrations.join(',\n')}
+];
 const SPIDER_PREFIX = '/spider';
 let server = null;
+let loadedSites = [];
 
 function createSafeDb() {
   const baseDir = process.env.NODE_PATH || '';
@@ -453,22 +463,109 @@ function createServerFactory() {
   return (handler) => http.createServer((req, res) => handler(req, res));
 }
 
-function buildSites() {
-  return SPIDERS.map((spider) => ({
+async function registerEntry(instance, item) {
+  const { entry, fallback } = item;
+  const target = typeof entry === 'function' ? entry : (entry && typeof entry.default === 'function' ? entry.default : null);
+
+  if (target) {
+    // Fastify T4 源（module.exports = async (app, opt) => { app.get(api, handler); opt.sites.push(meta); }）
+    const routes = new Map();
+    const opt = { sites: [], ext: {} };
+    const fakeApp = {
+      log: instance.log,
+      get(routePath, handler) { routes.set(routePath, handler); },
+      post() {},
+    };
+    await target(fakeApp, opt);
+    const meta = opt.sites[0] || fallback;
+    const apiPath = meta.api || [...routes.keys()][0];
+    const handler = routes.get(apiPath);
+    if (!handler) return;
+
+    // 同时保留原始 GET 路由兼容 T4 访问
+    if (apiPath) {
+      instance.get(apiPath, handler);
+    }
+
+    const prefix = \`\${SPIDER_PREFIX}/\${meta.key}/3\`;
+    const invokeT4 = async (query) => {
+      const fakeReq = { query, headers: {}, params: {}, body: {} };
+      return await handler(fakeReq);
+    };
+
+    instance.register(async (sub) => {
+      sub.post('/init', async () => ({}));
+      sub.post('/home', async () => await invokeT4({}));
+      sub.post('/category', async (req) => {
+        const body = req.body || {};
+        return await invokeT4({
+          ac: 'detail',
+          t: body.id !== undefined ? String(body.id) : '',
+          pg: String(body.page || 1),
+          extend: JSON.stringify(body.filters || {}),
+        });
+      });
+      sub.post('/detail', async (req) => {
+        const body = req.body || {};
+        const ids = Array.isArray(body.id) ? body.id.join(',') : String(body.id ?? '');
+        return await invokeT4({ ac: 'detail', ids });
+      });
+      sub.post('/play', async (req) => {
+        const body = req.body || {};
+        return await invokeT4({
+          flag: body.flag !== undefined ? String(body.flag) : '',
+          play: body.id !== undefined ? String(body.id) : '',
+        });
+      });
+      sub.post('/search', async (req) => {
+        const body = req.body || {};
+        return await invokeT4({
+          wd: body.wd !== undefined ? String(body.wd) : '',
+          pg: String(body.page || 1),
+          quick: '',
+        });
+      });
+    }, { prefix });
+
+    loadedSites.push({
+      key: meta.key,
+      name: meta.name,
+      type: 3,
+      api: prefix,
+      searchable: meta.searchable ?? 1,
+      quickSearch: meta.quickSearch ?? 1,
+      filterable: meta.filterable ?? 1,
+    });
+    return;
+  }
+
+  const spider = entry && entry.meta && entry.api ? entry : (entry && entry.default ? entry.default : null);
+  if (!spider || !spider.meta || !spider.api) return;
+  const prefix = \`\${SPIDER_PREFIX}/\${spider.meta.key}/\${spider.meta.type}\`;
+  instance.register(spider.api, { prefix });
+  loadedSites.push({
     key: spider.meta.key,
     name: spider.meta.name,
     type: spider.meta.type,
-    api: \`\${SPIDER_PREFIX}/\${spider.meta.key}/\${spider.meta.type}\`,
+    api: prefix,
     searchable: 1,
     quickSearch: 1,
     filterable: 1,
-  }));
+  });
+}
+
+function buildSites() {
+  return loadedSites;
 }
 
 async function router(instance) {
-  for (const spider of SPIDERS) {
-    const prefix = \`\${SPIDER_PREFIX}/\${spider.meta.key}/\${spider.meta.type}\`;
-    instance.register(spider.api, { prefix });
+  loadedSites = [];
+  for (const item of RAW_SPIDERS) {
+    try {
+      await registerEntry(instance, item);
+    } catch (err) {
+      console.error('[register failed]', item.fallback?.name || item.fallback?.key, err?.message || err);
+    }
   }
 
   instance.get('/check', async () => ({ run: !instance.stop }));
@@ -599,7 +696,11 @@ async function main() {
     const cfgMd5 = md5Hex(Buffer.from(configContent, 'utf8'));
     fs.writeFileSync(path.join(DIST_DIR, 'index.config.js.md5'), cfgMd5, 'utf8');
 
-    fs.writeFileSync(path.join(DIST_DIR, 'index.json'), `${JSON.stringify(sources, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(
+      path.join(DIST_DIR, 'index.json'),
+      `${JSON.stringify(sources.map(({ format: _f, ...rest }) => rest), null, 2)}\n`,
+      'utf8'
+    );
 
     console.log(`\n构建完成：`);
     console.log(`  index.js         ${(jsBuf.length / 1024).toFixed(1)} KB (md5=${jsMd5})`);

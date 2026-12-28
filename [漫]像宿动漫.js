@@ -620,7 +620,7 @@ async function search(inReq) {
 export default {
     meta: {
         key: 'xiangsu',
-        name: '像宿动漫',
+        name: '[漫]像宿动漫',
         type: 3,
     },
     api: async (fastify) => {
