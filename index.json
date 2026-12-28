@@ -35,25 +35,11 @@
     "revision": "9bccbf5678072712"
   },
   {
-    "key": "dongpiandi",
-    "type": 4,
-    "name": "[优]懂片帝4K",
-    "filename": "[优]懂片帝4K.js",
-    "revision": "1934b80f6a60bcc9"
-  },
-  {
     "key": "hetun4kk",
     "type": 4,
     "name": "[优]河豚4K",
     "filename": "[优]河豚4K.js",
     "revision": "8edf063bb5a1c9d2"
-  },
-  {
-    "key": "minuo",
-    "type": 4,
-    "name": "[优]米诺4K",
-    "filename": "[优]米诺4K.js",
-    "revision": "e236340f30ff39d1"
   },
   {
     "key": "pd4k",
@@ -68,13 +54,6 @@
     "name": "[优]未来4K",
     "filename": "[优]未来4K.js",
     "revision": "8d6e7e9231625ee5"
-  },
-  {
-    "key": "yitan4k",
-    "type": 4,
-    "name": "[优]影探4K",
-    "filename": "[优]影探4K.js",
-    "revision": "7506bf1e65b67497"
   },
   {
     "key": "mino",
