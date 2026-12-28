@@ -5,5 +5,47 @@
     "name": "稀饭",
     "filename": "稀饭.js",
     "revision": "94c59b4b42372efd"
+  },
+  {
+    "key": "xifan_next",
+    "type": 3,
+    "name": "稀饭Next",
+    "filename": "稀饭Next.js",
+    "revision": "3db01f0b8fb6db35"
+  },
+  {
+    "key": "cainfun",
+    "type": 3,
+    "name": "CainFun",
+    "filename": "chaifun1.js",
+    "revision": "5f8dbd8a5e91fbd4"
+  },
+  {
+    "key": "cycity",
+    "type": 3,
+    "name": "次元城",
+    "filename": "cyc.js",
+    "revision": "307cbbb1ee2236cc"
+  },
+  {
+    "key": "lmm",
+    "type": 3,
+    "name": "路漫漫",
+    "filename": "lmm.js",
+    "revision": "16ee9831337bcdde"
+  },
+  {
+    "key": "mino",
+    "type": 3,
+    "name": "MINO影视",
+    "filename": "mino1.js",
+    "revision": "432888ece285743c"
+  },
+  {
+    "key": "xiangsu",
+    "type": 3,
+    "name": "像宿动漫",
+    "filename": "xs1.js",
+    "revision": "44600b20a4bd2e97"
   }
 ]
