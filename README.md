@@ -21,6 +21,17 @@
 
 其中 `revision` 为源文件 UTF-8 内容的 SHA-256 哈希前 16 位。
 
+## 外部猫源整包导入（`index.js.md5`）
+
+本仓库通过 GitHub Actions 自动将根目录 `*.js` 打包发布到 **`dist` 分支**，供 CatPawPlay / CatPawOpen 等面板的「外部猫源」直接使用：
+
+```text
+https://raw.githubusercontent.com/monsoonwind/catpaw-sources/dist/index.js.md5
+```
+
+- `main` 分支只保留单文件 `*.js`、`index.json` 与极简构建脚本（`build/` + `.github/workflows/build-dist.yml`）；
+- 每次推送 `.js` 变动到 `main`，Actions 会自动构建并更新 `dist` 分支的 `index.js`、`index.js.md5`、`index.config.js`、`index.config.js.md5` 和 `index.json`。
+
 ## 使用方式
 
 - 可直接通过客户端的「本地 JS / 远程 JS」导入单个 `.js` 文件，或使用对应 GitHub Raw 链接：

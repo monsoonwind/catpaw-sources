@@ -1,0 +1,48 @@
+name: Build and Publish dist
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '**.js'
+      - 'build/**'
+      - '.github/workflows/build-dist.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-dist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install builder dependencies
+        working-directory: build
+        run: npm install --no-audit --no-fund
+
+      - name: Build dist bundle
+        working-directory: build
+        run: node build.mjs
+
+      - name: Publish dist branch
+        run: |
+          rm -rf /tmp/dist-out
+          mkdir -p /tmp/dist-out
+          cp build/dist/* /tmp/dist-out/
+          cd /tmp/dist-out
+          git init -b dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "build(dist): from ${{ github.sha }}"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push --force origin dist
