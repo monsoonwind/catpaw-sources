@@ -15,7 +15,8 @@ const http = require("http");
 const https = require("https");
 
 const _http = axios.create({
-  timeout: 20 * 1000,
+  timeout: 10 * 1000,
+  proxy: false,
   httpsAgent: new https.Agent({ keepAlive: true, rejectUnauthorized: false }),
   httpAgent: new http.Agent({ keepAlive: true }),
   maxRedirects: 5,
@@ -83,11 +84,11 @@ function buildUrl(ac, { tid, pg, wd, ids } = {}) {
   return `${baseUrl()}?${parts.join("&")}`;
 }
 
-async function getJson(url, timeout = 20000) {
+async function getJson(url, timeout = 8000, maxAttempts = 3) {
   const now = Date.now();
   const hit = runtime.cache.get(url);
   if (hit && now - hit[0] < 300000) return hit[1];
-  for (let attempt = 0; attempt < 6; attempt += 1) {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       const response = await _http.get(url, {
         headers: {
@@ -99,15 +100,29 @@ async function getJson(url, timeout = 20000) {
         responseType: "json",
         validateStatus: () => true,
       });
-      const data = response?.data;
-      if (data && typeof data === "object") {
+      let data = response?.data;
+      if (typeof data === "string") {
+        const trimmed = data.trim();
+        if (trimmed.startsWith("{")) {
+          try {
+            data = JSON.parse(trimmed);
+          } catch {}
+        }
+      }
+      if (data && typeof data === "object" && Array.isArray(data.list)) {
+        if (runtime.cache.size >= 200) {
+          const oldestKey = runtime.cache.keys().next().value;
+          if (oldestKey !== undefined) runtime.cache.delete(oldestKey);
+        }
         runtime.cache.set(url, [now, data]);
         return data;
       }
     } catch (e) {
       log("❌", "请求失败", url, e.message);
     }
-    await sleep(800 + 600 * attempt);
+    if (attempt + 1 < maxAttempts) {
+      await sleep(700 + 600 * attempt);
+    }
   }
   return {};
 }
@@ -171,7 +186,7 @@ async function _detail(ids) {
   if (!vid) return { list: [] };
   log("📄", "详情", vid);
   try {
-    const data = await getJson(buildUrl("detail", { ids: vid }), 25000);
+    const data = await getJson(buildUrl("detail", { ids: vid }), 12000, 3);
     const info = listOf(data.list)[0];
     if (!info) return { list: [] };
     const vod = parseVod(info) || { vod_id: vid, vod_name: "", vod_pic: "", vod_remarks: "" };
@@ -195,8 +210,10 @@ async function _detail(ids) {
         if (!part) continue;
         let title = "";
         let url = "";
-        if (part.includes("$")) {
-          [title, url] = part.split("$", 2).map((s) => s.trim());
+        const splitIdx = part.indexOf("$");
+        if (splitIdx >= 0) {
+          title = part.slice(0, splitIdx).trim();
+          url = part.slice(splitIdx + 1).trim();
         } else {
           url = part;
         }
@@ -294,7 +311,7 @@ async function resolveUrl(url) {
   try {
     const response = await _http.get(target, {
       headers: { "User-Agent": UA },
-      timeout: 20000,
+      timeout: 7000,
       responseType: "text",
       validateStatus: () => true,
     });
@@ -313,10 +330,14 @@ async function resolveUrl(url) {
   return "";
 }
 
+function normalizeUrl(url) {
+  const target = text(url);
+  if (target.startsWith("//")) return `https:${target}`;
+  return target;
+}
+
 function direct(url) {
-  let target = url;
-  if (target.startsWith("//")) target = `https:${target}`;
-  return { parse: 0, jx: 0, url: target, header: { "User-Agent": UA } };
+  return { parse: 0, jx: 0, url: normalizeUrl(url), header: { "User-Agent": UA } };
 }
 
 async function _play(flag, playUrl) {
@@ -330,7 +351,8 @@ async function _play(flag, playUrl) {
   let real = await resolveUrl(id);
   if (!real && kl) real = await resolveUrl(kl);
   if (real && VIDEO_RE.test(real)) return direct(real);
-  return { parse: 1, jx: 0, url: id, header: { "User-Agent": UA } };
+  const sniffTarget = normalizeUrl(real || kl || id);
+  return { parse: 1, jx: 0, url: sniffTarget, header: { "User-Agent": UA } };
 }
 
 // ==================== 路由注册（Fastify T4）====================

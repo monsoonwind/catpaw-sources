@@ -33,6 +33,27 @@ jobs:
         working-directory: build
         run: node build.mjs
 
+      - name: Verify dist bundle & index consistency
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const code = fs.readFileSync("./build/dist/index.js", "utf8");
+            const mod = { exports: {} };
+            new Function("exports", "require", "module", "__filename", "__dirname", code)(
+              mod.exports, require, mod, path.resolve("./build/dist/index.js"), path.resolve("./build/dist")
+            );
+            const bundle = mod.exports.default || mod.exports;
+            if (typeof bundle.start !== "function" || typeof bundle.stop !== "function") {
+              throw new Error("dist/index.js 未导出 start/stop");
+            }
+            const mainIndex = fs.existsSync("./index.json") ? fs.readFileSync("./index.json", "utf8").trim() : "";
+            const distIndex = fs.readFileSync("./build/dist/index.json", "utf8").trim();
+            if (mainIndex !== distIndex) {
+              console.log("::warning title=index.json out of sync::main 分支 index.json 与最新源码 revision 不一致，建议在本地运行 npm run index:sources 后提交。");
+            }
+          '
+
       - name: Publish dist branch
         run: |
           rm -rf /tmp/dist-out

@@ -1,24 +1,41 @@
 const PUB_URL = 'https://www.cycity.pro/';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+const REQUEST_TIMEOUT_MS = 10000;
+const TOKEN_TTL_MS = 6 * 60 * 60 * 1000;
+const PLAY_CACHE_TTL_MS = 2 * 60 * 1000;
 
 let host = '';
+let hostRoutes = [];
 let token = '';
-let tokenDay = '';
+let tokenTime = 0;
+let loginPromise = null;
 let zonesCache = null;
+let zonesCacheTime = 0;
+const playUrlCache = new Map();
+let playQueue = Promise.resolve();
+let lastPlayReqAt = 0;
 
-async function ensureHost() {
-    if (host) return host;
-    const html = await (await fetch(PUB_URL, { headers: { 'User-Agent': UA } })).text();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function ensureHost(force = false) {
+    if (!force && host) return host;
+    const html = await (await fetch(PUB_URL, {
+        headers: { 'User-Agent': UA },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    })).text();
     const m = html.match(/const\s+PLATFORMS\s*=\s*(\[[\s\S]*?\]);/);
     if (!m) throw new Error('次元城发布页解析失败');
     const platforms = new Function('return ' + m[1] + ';')();
     const web = platforms.find(p => p.id === 'web');
-    host = (web && web.routes && web.routes[0] && web.routes[0].url || '').replace(/\/+$/, '');
+    hostRoutes = ((web && web.routes) || [])
+        .map(r => String((r && r.url) || '').replace(/\/+$/, ''))
+        .filter(Boolean);
+    host = hostRoutes[0] || '';
     if (!host) throw new Error('未获取到次元城主站地址');
     return host;
 }
 
-async function apiRequest(path, dataObj = null, method = 'GET', skipAuth = false) {
+async function apiRequestRaw(path, dataObj = null, method = 'GET', { skipAuth = false, retriedAuth = false, retriedHost = false } = {}) {
     const base = await ensureHost();
     if (!skipAuth) await ensureToken();
 
@@ -31,9 +48,9 @@ async function apiRequest(path, dataObj = null, method = 'GET', skipAuth = false
         'x-app-version': 'cycweb',
         'referer': base,
     };
-    if (token) headers['Authorization'] = token;
+    if (!skipAuth && token) headers['Authorization'] = token;
 
-    const opts = { method, headers };
+    const opts = { method, headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) };
     if (dataObj && typeof dataObj === 'object' && Object.keys(dataObj).length > 0) {
         if (method === 'GET') {
             const qs = Object.entries(dataObj)
@@ -47,27 +64,68 @@ async function apiRequest(path, dataObj = null, method = 'GET', skipAuth = false
         }
     }
 
-    const json = await (await fetch(url, opts)).json();
-    return json.data;
+    let resp;
+    try {
+        resp = await fetch(url, opts);
+    } catch (err) {
+        if (!retriedHost && hostRoutes.length > 1) {
+            const nextIdx = (hostRoutes.indexOf(host) + 1) % hostRoutes.length;
+            host = hostRoutes[nextIdx];
+            return await apiRequestRaw(path, dataObj, method, { skipAuth, retriedAuth, retriedHost: true });
+        }
+        throw err;
+    }
+
+    const text = await resp.text();
+    let json = null;
+    try {
+        json = JSON.parse(text);
+    } catch {
+        throw new Error(`次元城响应非 JSON (HTTP ${resp.status})`);
+    }
+
+    if (!skipAuth && !retriedAuth && (resp.status === 401 || json?.code === 401)) {
+        await ensureToken(true);
+        return await apiRequestRaw(path, dataObj, method, { skipAuth: false, retriedAuth: true, retriedHost });
+    }
+
+    return { status: resp.status, json };
 }
 
-async function ensureToken() {
-    const today = String(new Date().getDate());
-    if (token && tokenDay === today) return token;
-    const res = await apiRequest('/api/auth/login', { username: 'chacuo1', password: 'chacuo1' }, 'POST', true);
-    if (res && res.token) {
-        token = res.token;
-        tokenDay = today;
-    }
-    return token;
+async function apiRequest(path, dataObj = null, method = 'GET', skipAuth = false) {
+    const { json } = await apiRequestRaw(path, dataObj, method, { skipAuth });
+    return json ? json.data : null;
+}
+
+async function ensureToken(force = false) {
+    if (!force && token && Date.now() - tokenTime < TOKEN_TTL_MS) return token;
+    if (loginPromise) return await loginPromise;
+
+    loginPromise = (async () => {
+        try {
+            const username = process.env.CYCITY_USER || 'chacuo1';
+            const password = process.env.CYCITY_PASS || 'chacuo1';
+            const res = await apiRequest('/api/auth/login', { username, password }, 'POST', true);
+            if (res && res.token) {
+                token = res.token;
+                tokenTime = Date.now();
+            }
+            return token;
+        } finally {
+            loginPromise = null;
+        }
+    })();
+
+    return await loginPromise;
 }
 
 async function init() { return {}; }
 
 async function home() {
-    if (!zonesCache) {
+    if (!zonesCache || Date.now() - zonesCacheTime > 30 * 60 * 1000) {
         const res = await apiRequest('/api/video-zones');
         zonesCache = (res && res.list) || [];
+        zonesCacheTime = Date.now();
     }
     const classes = [{ type_id: 'recommend', type_name: '推荐' }];
     const filters = {};
@@ -165,13 +223,22 @@ async function detail(inReq) {
                 res1.list.forEach(s => sections.push(`${s.title}$${s.id}`));
                 const total = (res1.pager && res1.pager.total) ? parseInt(res1.pager.total, 10) : sections.length;
                 const totalPages = Math.ceil(total / pageSize);
-                for (let p = 2; p <= totalPages; p++) {
-                    const resN = await apiRequest(`/api/videos/${info.id}/sections`, {
-                        player_code: pf.code,
-                        page: p,
-                        page_size: pageSize,
+                const extraPages = [];
+                for (let p = 2; p <= totalPages; p++) extraPages.push(p);
+                for (let i = 0; i < extraPages.length; i += 4) {
+                    const batch = extraPages.slice(i, i + 4);
+                    const batchResults = await Promise.all(
+                        batch.map(p =>
+                            apiRequest(`/api/videos/${info.id}/sections`, {
+                                player_code: pf.code,
+                                page: p,
+                                page_size: pageSize,
+                            })
+                        )
+                    );
+                    batchResults.forEach(resN => {
+                        if (resN && resN.list) resN.list.forEach(s => sections.push(`${s.title}$${s.id}`));
                     });
-                    if (resN && resN.list) resN.list.forEach(s => sections.push(`${s.title}$${s.id}`));
                 }
             }
             urls.push(sections.join('#'));
@@ -191,9 +258,45 @@ async function detail(inReq) {
     return { list: videos };
 }
 
+async function fetchPlayUrlWithBackoff(secId) {
+    const cached = playUrlCache.get(secId);
+    if (cached && Date.now() < cached.exp) return cached.url;
+
+    const delays = [0, 1400, 2600];
+    let lastMsg = '';
+    for (let i = 0; i < delays.length; i++) {
+        if (delays[i] > 0) await sleep(delays[i]);
+        const gap = Date.now() - lastPlayReqAt;
+        if (gap < 600) await sleep(600 - gap);
+        lastPlayReqAt = Date.now();
+
+        const { status, json } = await apiRequestRaw(`/api/v2/sections/${secId}/play-url`);
+        const url = (json && json.data && json.data.url) ? String(json.data.url) : '';
+        if (url) {
+            if (playUrlCache.size >= 100) {
+                const oldest = playUrlCache.keys().next().value;
+                if (oldest !== undefined) playUrlCache.delete(oldest);
+            }
+            playUrlCache.set(secId, { url, exp: Date.now() + PLAY_CACHE_TTL_MS });
+            return url;
+        }
+        lastMsg = String((json && json.msg) || `HTTP ${status}`);
+        if (status !== 429 && json?.code !== 429) break;
+    }
+    if (lastMsg) console.error(`[cycity play] section=${secId} ${lastMsg}`);
+    return '';
+}
+
 async function play(inReq) {
-    const res = await apiRequest(`/api/v2/sections/${inReq.body.id}/play-url`);
-    return { parse: 0, url: (res && res.url) || '' };
+    const secId = String(inReq.body.id || '').trim();
+    if (!secId) return { parse: 0, url: '' };
+    const hit = playUrlCache.get(secId);
+    if (hit && Date.now() < hit.exp) return { parse: 0, url: hit.url };
+
+    const task = playQueue.then(() => fetchPlayUrlWithBackoff(secId));
+    playQueue = task.catch(() => '');
+    const url = await task;
+    return { parse: 0, url };
 }
 
 async function search(inReq) {

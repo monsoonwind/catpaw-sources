@@ -9,7 +9,7 @@
  *  - 动态密钥（/api/v5/find/app/zone）
  *  - protobuf 请求/响应编解码（纯 JS 实现）
  *  - 详情多线路：清晰度分组 + 线路排序/屏蔽
- *  - 播放：videoUsableUrl 解析直链（含响应头）
+ *  - 播放：videoUsableUrl 解析直链（含响应头，自动区分直链与官方网页嗅探）
  * ============================================================================
  */
 
@@ -27,7 +27,8 @@ const http = require("http");
 const https = require("https");
 
 const _http = axios.create({
-  timeout: 18 * 1000,
+  timeout: 15 * 1000,
+  proxy: false,
   httpsAgent: new https.Agent({ keepAlive: true, rejectUnauthorized: false }),
   httpAgent: new http.Agent({ keepAlive: true }),
   maxRedirects: 5,
@@ -50,6 +51,9 @@ const USER_AGENT = "okhttp/3.12.1";
 const COMMON_KEY = "ed5fdsgucxumegqa";
 const PAGE_LIMIT = 21;
 
+const OFFICIAL_WEB_PAGE_RE =
+  /^https?:\/\/(?:[^/]+\.)?(?:youku\.com\/v_show|qq\.com\/x\/(?:cover|page)|iqiyi\.com\/(?:v_|w_|a_)|mgtv\.com\/b\/|bilibili\.com\/(?:video|bangumi\/play)|sohu\.com\/v\/|le\.com\/ptv\/vplay|1905\.com\/vod\/play|pptv\.com\/show)/i;
+
 // ==================== 运行时状态 ====================
 const state = {
   config: { ...DEFAULT_CONFIG },
@@ -62,6 +66,7 @@ const state = {
   lineOrder: [],
   lineBlock: [],
   initialized: false,
+  initPromise: null,
 };
 
 let log = () => {};
@@ -92,6 +97,29 @@ function objectOf(value) {
 function parseCardRequest(extend) {
   if (extend && typeof extend === "object") return extend;
   return objectOf(extend);
+}
+function decodeExtendQuery(query = {}) {
+  if (query.extend) {
+    const obj = objectOf(query.extend);
+    if (Object.keys(obj).length) return obj;
+  }
+  if (query.ext) {
+    const plain = objectOf(query.ext);
+    if (Object.keys(plain).length) return plain;
+    try {
+      const decoded = Buffer.from(String(query.ext), "base64").toString("utf8");
+      const obj = objectOf(decoded);
+      if (Object.keys(obj).length) return obj;
+    } catch {}
+  }
+  return {};
+}
+function isWebPagePlayUrl(url) {
+  const s = trim(url);
+  if (!s) return false;
+  if (/\.(?:mp4|m3u8|flv|mkv|avi|ts|mov|mpd|m4a|wmv)(?:[?#].*)?$/i.test(s)) return false;
+  if (OFFICIAL_WEB_PAGE_RE.test(s)) return true;
+  return /\.s?html?(?:[?#].*)?$/i.test(s);
 }
 
 // ==================== 加密工具 ====================
@@ -207,6 +235,7 @@ function configure(values = {}) {
   state.version = trim(state.config.vName, "3.0.2.1");
   state.dynamicKey = "";
   state.initialized = false;
+  state.initPromise = null;
   const from = trim(state.config.from);
   const parts = from.split("@");
   state.lineOrder = parts[0]
@@ -221,7 +250,7 @@ async function loadRemoteConfig() {
   if (!state.host || !/\.(?:txt|json)$/i.test(state.host)) return;
   try {
     const response = await _http.get(state.host, {
-      timeout: 12000,
+      timeout: 10000,
       responseType: "text",
       validateStatus: () => true,
     });
@@ -324,7 +353,7 @@ async function apiPost(path, body) {
   if (!state.host) throw new Error("接口域名获取失败");
   const response = await _http.post(`${state.host}${path}`, body, {
     headers: publicHeaders(true),
-    timeout: 18000,
+    timeout: 15000,
     responseType: "arraybuffer",
     validateStatus: () => true,
   });
@@ -335,7 +364,7 @@ async function getJson(path) {
   if (!state.host) throw new Error("接口域名获取失败");
   const response = await _http.get(`${state.host}${path}`, {
     headers: publicHeaders(false),
-    timeout: 18000,
+    timeout: 15000,
     responseType: "json",
     validateStatus: () => true,
   });
@@ -365,18 +394,24 @@ async function loadDynamicKey() {
 
 async function initialize() {
   await loadRemoteConfig();
-  if (state.host) {
+  if (state.host && !/\.(?:txt|json)$/i.test(state.host)) {
     try {
       await loadDynamicKey();
     } catch (e) {
       log("❌", "动态密钥失败", e.message);
     }
+    state.initialized = true;
   }
-  state.initialized = true;
 }
 
 async function ensureInitialized() {
-  if (!state.initialized) await initialize();
+  if (state.initialized) return;
+  if (!state.initPromise) {
+    state.initPromise = initialize().finally(() => {
+      state.initPromise = null;
+    });
+  }
+  await state.initPromise;
 }
 
 // ==================== 数据解析 ====================
@@ -463,7 +498,7 @@ function buildFilters(classes) {
     "悬疑", "动画", "纪录片", "伦理", "冒险", "奇幻"]);
   const area = optGroup("地区", ["内地", "香港", "台湾", "美国", "韩国", "日本", "泰国",
     "印度", "法国", "英国", "德国", "其他"]);
-  const year = optGroup("年份", Array.from({ length: 13 }, (_, i) => String(2026 - i)));
+  const year = optGroup("年份", Array.from({ length: 14 }, (_, i) => String(new Date().getFullYear() - i)));
   const lang = optGroup("语言", ["国语", "英语", "日语", "韩语", "粤语", "法语"]);
   const filters = {};
   for (const item of classes) {
@@ -557,7 +592,8 @@ async function _category(tid, pg, extend) {
         vod_remarks: fieldText(first(f, 13)),
       });
     }
-    return { page, pagecount: 9999, limit: PAGE_LIMIT, total: 9999, list: dramas };
+    const pagecount = dramas.length >= PAGE_LIMIT ? page + 1 : page;
+    return { page, pagecount, limit: PAGE_LIMIT, total: pagecount * PAGE_LIMIT, list: dramas };
   } catch (e) {
     log("❌", "分类失败", e.message);
     return { page, pagecount: 1, limit: PAGE_LIMIT, total: 0, list: [] };
@@ -624,9 +660,11 @@ async function _search(wd, pg, quick) {
       "/api/proto/v5/drama/search",
       secureBody({ searchKeys: keyword, page: String(page), pagesize: String(PAGE_LIMIT) })
     );
-    let list = parseDramaPage(raw).slice(0, 1);
+    let list = parseDramaPage(raw);
+    const hasMore = list.length >= PAGE_LIMIT;
     if (quick === "true" || quick === "1") list = list.slice(0, 10);
-    return { page, pagecount: list.length ? page + 1 : page, limit: PAGE_LIMIT, total: list.length, list };
+    const pagecount = hasMore ? page + 1 : page;
+    return { page, pagecount, limit: PAGE_LIMIT, total: list.length, list };
   } catch (e) {
     log("❌", "搜索失败", e.message);
     return { page, pagecount: 1, limit: PAGE_LIMIT, total: 0, list: [] };
@@ -651,11 +689,15 @@ async function _play(flag, playId) {
       if (key) headers[key] = fieldText(first(item, 2));
     }
     const url = fieldText(first(fields, 1));
-    if (url) return { parse: 0, jx: 0, url, header: headers };
-    return { parse: 1, jx: 0, url: "", header: {} };
+    if (url) {
+      const needParse = isWebPagePlayUrl(url) ? 1 : 0;
+      return { parse: needParse, jx: 0, url, header: headers };
+    }
+    const fallbackUrl = trim(params.playUrl);
+    return { parse: 1, jx: 0, url: /^https?:\/\//i.test(fallbackUrl) ? fallbackUrl : "", header: {} };
   } catch (e) {
     log("❌", "播放失败", e.message);
-    return { parse: 1, jx: 0, url: id, header: {} };
+    return { parse: 1, jx: 0, url: /^https?:\/\//i.test(id) ? id : "", header: {} };
   }
 }
 
@@ -681,19 +723,13 @@ module.exports = async (app, opt) => {
   };
 
   app.get(meta.api, async (req) => {
-    const { t, ac, pg, ids, flag, play, wd, quick, extend } = req.query;
+    const { t, ac, pg, ids, flag, play, wd, quick } = req.query;
     try {
       if (play) return await _play(flag || "", play);
       if (wd) return await _search(wd, pg || "1", quick);
       if (ac === "detail") {
         if (t) {
-          let extendObj = {};
-          if (extend) {
-            try {
-              extendObj = JSON.parse(extend);
-            } catch {}
-          }
-          return await _category(t, pg || "1", extendObj);
+          return await _category(t, pg || "1", decodeExtendQuery(req.query));
         }
         if (ids)
           return await _detail(String(ids).split(",").map((s) => s.trim()).filter(Boolean));
@@ -709,7 +745,7 @@ module.exports = async (app, opt) => {
   const ext = opt && opt.ext ? opt.ext : {};
   if (ext && typeof ext === "object") configure({ ...DEFAULT_CONFIG, ...ext });
   else configure(DEFAULT_CONFIG);
-  initialize().catch(() => {});
+  ensureInitialized().catch(() => {});
 
   if (opt && Array.isArray(opt.sites)) opt.sites.push(meta);
   log("🚀", meta.name, "加载完成");

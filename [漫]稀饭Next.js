@@ -1,4 +1,8 @@
 import crypto from 'crypto';
+import http from 'http';
+import https from 'https';
+import tls from 'tls';
+import zlib from 'zlib';
 
 const API_HOST = 'https://api.xifanacg.com';
 const BASE_KEY = 'sb_publishable_OBIVAWACIX6lPXrO98_z24_HcsmalkA';
@@ -22,6 +26,237 @@ let homeDataCache = null;
 let homeCacheTime = 0;
 let weekCache = null;
 let weekCacheTime = 0;
+let transportMode = 'auto'; // 'auto' | 'direct' | 'proxy'
+
+function getEnvProxyUrl() {
+    if (process.env.NODE_USE_ENV_PROXY === '1') return '';
+    const raw =
+        process.env.HTTPS_PROXY ||
+        process.env.https_proxy ||
+        process.env.HTTP_PROXY ||
+        process.env.http_proxy ||
+        '';
+    if (!raw || !/^https?:\/\//i.test(raw.trim())) return '';
+    try {
+        const u = new URL(raw.trim());
+        return u.hostname && u.port ? u.toString() : '';
+    } catch {
+        return '';
+    }
+}
+
+function decompressBody(buf, encoding) {
+    const enc = String(encoding || '').toLowerCase();
+    if (!buf.length || !enc || enc === 'identity') return buf;
+    try {
+        if (enc.includes('br') && typeof zlib.brotliDecompressSync === 'function') {
+            return zlib.brotliDecompressSync(buf);
+        }
+        if (enc.includes('gzip')) return zlib.gunzipSync(buf);
+        if (enc.includes('deflate')) {
+            try { return zlib.inflateSync(buf); } catch { return zlib.inflateRawSync(buf); }
+        }
+    } catch {}
+    return buf;
+}
+
+function requestViaHttpProxy(targetUrl, proxyUrl, opts = {}, timeoutMs = 10000, redirectCount = 0) {
+    return new Promise((resolve, reject) => {
+        if (redirectCount > 5) {
+            reject(new Error('Too many redirects'));
+            return;
+        }
+        const target = new URL(targetUrl);
+        const proxy = new URL(proxyUrl);
+        const method = String(opts.method || 'GET').toUpperCase();
+        const reqHeaders = { 'Accept-Encoding': 'gzip, deflate, br', ...(opts.headers || {}) };
+        const bodyBuf = opts.body ? Buffer.from(opts.body, 'utf8') : null;
+        if (bodyBuf && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length')) {
+            reqHeaders['Content-Length'] = String(bodyBuf.length);
+        }
+
+        let settled = false;
+        let connectReq = null;
+        let innerReq = null;
+        let tunnelSocket = null;
+
+        const finishErr = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { connectReq?.destroy(); } catch {}
+            try { innerReq?.destroy(); } catch {}
+            try { tunnelSocket?.destroy(); } catch {}
+            reject(err);
+        };
+
+        const timer = setTimeout(() => finishErr(new Error('Proxy request timeout')), timeoutMs);
+        if (opts.signal) {
+            if (opts.signal.aborted) {
+                finishErr(opts.signal.reason || new Error('Aborted'));
+                return;
+            }
+            opts.signal.addEventListener('abort', () => finishErr(opts.signal.reason || new Error('Aborted')), { once: true });
+        }
+
+        const handleResponse = (res) => {
+            const status = res.statusCode || 0;
+            const loc = res.headers.location;
+            if (loc && [301, 302, 303, 307, 308].includes(status)) {
+                res.resume();
+                clearTimeout(timer);
+                settled = true;
+                const nextUrl = new URL(loc, target).toString();
+                const nextOpts = status === 303 ? { ...opts, method: 'GET', body: undefined } : opts;
+                requestViaHttpProxy(nextUrl, proxyUrl, nextOpts, timeoutMs, redirectCount + 1).then(resolve, reject);
+                return;
+            }
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('error', finishErr);
+            res.on('end', () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                const decoded = decompressBody(Buffer.concat(chunks), res.headers['content-encoding']);
+                const textVal = decoded.toString('utf8');
+                resolve({
+                    ok: status >= 200 && status < 300,
+                    status,
+                    async text() { return textVal; },
+                });
+            });
+        };
+
+        if (target.protocol === 'http:') {
+            innerReq = http.request(
+                {
+                    host: proxy.hostname,
+                    port: Number(proxy.port) || 80,
+                    method,
+                    path: target.toString(),
+                    headers: { ...reqHeaders, Host: target.host },
+                },
+                handleResponse
+            );
+            innerReq.on('error', finishErr);
+            if (bodyBuf) innerReq.write(bodyBuf);
+            innerReq.end();
+            return;
+        }
+
+        const targetPort = Number(target.port) || 443;
+        const connectHeaders = { Host: `${target.hostname}:${targetPort}` };
+        if (proxy.username || proxy.password) {
+            const auth = Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64');
+            connectHeaders['Proxy-Authorization'] = `Basic ${auth}`;
+        }
+
+        connectReq = (proxy.protocol === 'https:' ? https : http).request({
+            host: proxy.hostname,
+            port: Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80),
+            method: 'CONNECT',
+            path: `${target.hostname}:${targetPort}`,
+            headers: connectHeaders,
+        });
+        connectReq.on('error', finishErr);
+        connectReq.on('connect', (res, socket) => {
+            tunnelSocket = socket;
+            if (res.statusCode !== 200) {
+                finishErr(new Error(`Proxy CONNECT HTTP ${res.statusCode}`));
+                return;
+            }
+            const tlsSocket = tls.connect({
+                socket,
+                servername: target.hostname,
+                ALPNProtocols: ['http/1.1'],
+            });
+            tlsSocket.on('error', finishErr);
+            const singleUseAgent = new https.Agent({ keepAlive: false });
+            singleUseAgent.createConnection = () => tlsSocket;
+            innerReq = https.request(
+                {
+                    hostname: target.hostname,
+                    port: targetPort,
+                    method,
+                    path: `${target.pathname}${target.search}`,
+                    headers: reqHeaders,
+                    agent: singleUseAgent,
+                },
+                handleResponse
+            );
+            innerReq.on('error', finishErr);
+            if (bodyBuf) innerReq.write(bodyBuf);
+            innerReq.end();
+        });
+        connectReq.end();
+    });
+}
+
+async function smartFetch(url, opts = {}, timeoutMs = 12000) {
+    const proxyUrl = getEnvProxyUrl();
+    if (!proxyUrl) {
+        return await fetch(url, { ...opts, signal: AbortSignal.timeout(timeoutMs) });
+    }
+    if (transportMode === 'proxy') {
+        try {
+            return await requestViaHttpProxy(url, proxyUrl, opts, timeoutMs);
+        } catch (proxyErr) {
+            const directResp = await fetch(url, { ...opts, signal: AbortSignal.timeout(timeoutMs) });
+            transportMode = 'direct';
+            return directResp;
+        }
+    }
+    if (transportMode === 'direct') {
+        try {
+            return await fetch(url, { ...opts, signal: AbortSignal.timeout(timeoutMs) });
+        } catch {
+            const proxyResp = await requestViaHttpProxy(url, proxyUrl, opts, timeoutMs);
+            transportMode = 'proxy';
+            return proxyResp;
+        }
+    }
+
+    // auto 模式：直连先行，1.5s 未响应或报错即并发启动本地代理竞速，胜出者锁定后续通道
+    const directCtrl = new AbortController();
+    const proxyCtrl = new AbortController();
+    const directTimer = setTimeout(() => directCtrl.abort(new Error('Direct timeout')), timeoutMs);
+
+    const directTask = fetch(url, { ...opts, signal: directCtrl.signal }).then((res) => ({
+        mode: 'direct',
+        res,
+    }));
+    const proxyTask = new Promise((resolve, reject) => {
+        const hedgeTimer = setTimeout(() => {
+            requestViaHttpProxy(url, proxyUrl, { ...opts, signal: proxyCtrl.signal }, timeoutMs)
+                .then((res) => resolve({ mode: 'proxy', res }), reject);
+        }, 1500);
+        proxyCtrl.signal.addEventListener('abort', () => {
+            clearTimeout(hedgeTimer);
+            reject(new Error('Aborted'));
+        }, { once: true });
+        directTask.catch(() => {
+            clearTimeout(hedgeTimer);
+            if (!proxyCtrl.signal.aborted) {
+                requestViaHttpProxy(url, proxyUrl, { ...opts, signal: proxyCtrl.signal }, timeoutMs)
+                    .then((res) => resolve({ mode: 'proxy', res }), reject);
+            }
+        });
+    });
+
+    try {
+        const winner = await Promise.any([directTask, proxyTask]);
+        transportMode = winner.mode;
+        if (winner.mode === 'direct') proxyCtrl.abort();
+        else directCtrl.abort();
+        return winner.res;
+    } catch (aggErr) {
+        const firstErr = aggErr?.errors?.[0];
+        throw firstErr || aggErr;
+    } finally {
+        clearTimeout(directTimer);
+    }
+}
 
 // ==========================================
 // 1. 客户端会话鉴权 (Challenge -> Proof -> Exchange)
@@ -140,7 +375,6 @@ async function requestApi(method, path, dataObj = null, needAuth = true) {
     const opts = {
         method: upperMethod,
         headers,
-        signal: AbortSignal.timeout(12000),
     };
 
     if (upperMethod === 'POST') {
@@ -152,13 +386,18 @@ async function requestApi(method, path, dataObj = null, needAuth = true) {
         if (qs) url += (url.includes('?') ? '&' : '?') + qs;
     }
 
-    const resp = await fetch(url, opts);
+    const resp = await smartFetch(url, opts, 12000);
     const text = await resp.text();
+    let parsed;
     try {
-        return JSON.parse(text);
+        parsed = JSON.parse(text);
     } catch {
         throw new Error(`HTTP ${resp.status}: ${text.slice(0, 120)}`);
     }
+    if (!resp.ok && path.startsWith('/rest/')) {
+        throw new Error(`HTTP ${resp.status}: ${parsed?.message || text.slice(0, 120)}`);
+    }
+    return parsed;
 }
 
 function formatRemarks(it) {
@@ -479,10 +718,9 @@ async function play(inReq) {
 
         // 解析多清晰度 M3U8，返回 [1080P, url1, 720P, url2...]
         try {
-            const m3u8Text = await (await fetch(hls.url, {
+            const m3u8Text = await (await smartFetch(hls.url, {
                 headers: { 'User-Agent': 'xfdm-next app' },
-                signal: AbortSignal.timeout(10000),
-            })).text();
+            }, 10000)).text();
 
             const multiUrls = parseM3U8Master(m3u8Text, hls.url);
             if (multiUrls.length >= 2) {

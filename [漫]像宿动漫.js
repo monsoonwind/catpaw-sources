@@ -323,6 +323,7 @@ async function fetchBytes(url, useCache = true) {
 
 // 带游标缓存的分页请求
 async function fetchPagedU(cacheKey, targetPage, urlBuilder) {
+    if (cursorCache.size > 200) cursorCache.clear();
     if (targetPage <= 1) {
         cursorCache.delete(cacheKey);
         const res = decodeU(await fetchBytes(urlBuilder(0)));
@@ -424,8 +425,10 @@ async function init() {
 }
 
 async function home() {
-    const genreValues = await fetchTagFilterOptions('genre');
-    const markValues = await fetchTagFilterOptions('mark');
+    const [genreValues, markValues] = await Promise.all([
+        fetchTagFilterOptions('genre'),
+        fetchTagFilterOptions('mark'),
+    ]);
     const classes = [
         ...Object.entries(RECOMMEND_GROUPS).map(([type_id, type_name]) => ({ type_id, type_name })),
         { type_id: 'latest', type_name: '更新' },

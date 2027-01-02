@@ -13,8 +13,10 @@ const BASE_HEADERS = {
 };
 
 let host = '';
+let serverCandidates = [];
 let token = '';
 let tokenTime = 0;
+let bootupPromise = null;
 let classifyCache = null;
 
 function rsaEncrypt(str) {
@@ -48,69 +50,94 @@ async function fetchText(url, opts = {}) {
 async function bootupV2(force = false) {
     // 30 分钟内复用 token，避免频繁握手
     if (!force && host && token && Date.now() - tokenTime < 30 * 60 * 1000) return;
+    if (bootupPromise) return await bootupPromise;
 
-    if (!host) {
-        const srvText = await fetchText(SERVER_LIST_URL, { headers: { 'User-Agent': 'okhttp/4.12.0' } });
-        const srv = JSON.parse(srvText);
-        host = srv.server[0].replace(/\/+$/, '');
-    }
+    bootupPromise = (async () => {
+        try {
+            if (!serverCandidates.length || (force && !host)) {
+                const srvText = await fetchText(SERVER_LIST_URL, { headers: { 'User-Agent': 'okhttp/4.12.0' } });
+                const srv = JSON.parse(srvText);
+                serverCandidates = (Array.isArray(srv?.server) ? srv.server : [])
+                    .map(u => String(u || '').replace(/\/+$/, ''))
+                    .filter(Boolean);
+            }
+            const candidates = host
+                ? [host, ...serverCandidates.filter(h => h !== host)]
+                : serverCandidates;
+            if (!candidates.length) throw new Error('CainFun 服务器列表为空');
 
-    // 1) public_key（无鉴权头）
-    try {
-        await fetchText(`${host}/public_key?t=${Date.now()}`, { headers: BASE_HEADERS });
-    } catch {}
+            let lastErr = null;
+            for (const candidateHost of candidates) {
+                try {
+                    // 1) public_key（无鉴权头）
+                    try {
+                        await fetchText(`${candidateHost}/public_key?t=${Date.now()}`, { headers: BASE_HEADERS });
+                    } catch {}
 
-    // 2) system_config
-    try {
-        const ms = Date.now().toString();
-        const os = crypto.randomUUID();
-        const es = rsaEncrypt(`${os}&${ms}`);
-        await fetchText(`${host}/system_config?t=${ms}`, {
-            headers: { ...BASE_HEADERS, token: '', os, es },
-        });
-    } catch {}
+                    // 2) system_config
+                    try {
+                        const ms = Date.now().toString();
+                        const os = crypto.randomUUID();
+                        const es = rsaEncrypt(`${os}&${ms}`);
+                        await fetchText(`${candidateHost}/system_config?t=${ms}`, {
+                            headers: { ...BASE_HEADERS, token: '', os, es },
+                        });
+                    } catch {}
 
-    // 3) POST /bootup/v2
-    const uuid = crypto.randomUUID();
-    const ms = Date.now();
-    const ts = String(ms);
-    const es = rsaEncrypt(`${uuid}&${ts}`);
-    const auth = rsaEncrypt(`${uuid}|${CF_SECRET}|${ts}`);
-    const paramsJson = JSON.stringify({
-        uuid,
-        auth,
-        timestamp: ms,
-        version: '1',
-        platform: 'phone-android',
-    });
-    const b64 = Buffer.from(paramsJson, 'utf8').toString('base64');
-    const bd = '----dio-boundary-2132997531';
-    const body = `${bd}\r\ncontent-disposition: form-data; name="params"\r\n\r\n${b64}\r\n${bd}--\r\n`;
+                    // 3) POST /bootup/v2
+                    const uuid = crypto.randomUUID();
+                    const ms = Date.now();
+                    const ts = String(ms);
+                    const es = rsaEncrypt(`${uuid}&${ts}`);
+                    const auth = rsaEncrypt(`${uuid}|${CF_SECRET}|${ts}`);
+                    const paramsJson = JSON.stringify({
+                        uuid,
+                        auth,
+                        timestamp: ms,
+                        version: '1',
+                        platform: 'phone-android',
+                    });
+                    const b64 = Buffer.from(paramsJson, 'utf8').toString('base64');
+                    const bd = '----dio-boundary-2132997531';
+                    const body = `${bd}\r\ncontent-disposition: form-data; name="params"\r\n\r\n${b64}\r\n${bd}--\r\n`;
 
-    const respText = await fetchText(`${host}/bootup/v2?t=${ts}`, {
-        method: 'POST',
-        headers: {
-            ...BASE_HEADERS,
-            es,
-            os: uuid,
-            'content-type': 'multipart/form-data; boundary=--dio-boundary-2132997531',
-        },
-        body,
-    });
+                    const respText = await fetchText(`${candidateHost}/bootup/v2?t=${ts}`, {
+                        method: 'POST',
+                        headers: {
+                            ...BASE_HEADERS,
+                            es,
+                            os: uuid,
+                            'content-type': 'multipart/form-data; boundary=--dio-boundary-2132997531',
+                        },
+                        body,
+                    });
 
-    const data = parseData(respText);
-    const newToken = (data && data.token) || (data && data.data && data.data.token) || '';
-    if (!newToken) throw new Error('CainFun bootup/v2 获取 token 失败');
+                    const data = parseData(respText);
+                    const newToken = (data && data.token) || (data && data.data && data.data.token) || '';
+                    if (!newToken) throw new Error('CainFun bootup/v2 获取 token 失败');
 
-    token = newToken;
-    tokenTime = Date.now();
+                    host = candidateHost;
+                    token = newToken;
+                    tokenTime = Date.now();
 
-    // 4) 补全官方启动后的预热轨迹（并发、忽略错误）
-    Promise.allSettled([
-        resdata('/cainfun-api/system/update.json', true),
-        resdata('/cainfun-api/system/announcement/v2?platform=all', true),
-        resdata('/cainfun-api/system/announcement/v2?platform=Phone-Android', true),
-    ]).catch(() => {});
+                    // 4) 补全官方启动后的预热轨迹（并发、忽略错误）
+                    Promise.allSettled([
+                        resdata('/cainfun-api/system/update.json', true),
+                        resdata('/cainfun-api/system/announcement/v2?platform=all', true),
+                        resdata('/cainfun-api/system/announcement/v2?platform=Phone-Android', true),
+                    ]).catch(() => {});
+                    return;
+                } catch (err) {
+                    lastErr = err;
+                }
+            }
+            throw lastErr || new Error('CainFun bootup/v2 获取 token 失败');
+        } finally {
+            bootupPromise = null;
+        }
+    })();
+
+    return await bootupPromise;
 }
 
 async function resdata(path, isRetry = false) {
@@ -345,24 +372,34 @@ async function play(inReq) {
     try {
         await bootupV2(false);
         const [vid, sort, liveSource] = String(inReq.body.id).split('|');
-        const candidates = [];
         const initLs = Number(liveSource);
-        if (!isNaN(initLs)) candidates.push(initLs);
+        let fallbackUrl = '';
 
-        // 兜底候选线路：按 route 接口返回的全部 live_source 依次尝试
+        const tryRequestLine = async (tryLs) => {
+            const ka = genPlayKey(vid, sort, tryLs);
+            const res = await resdata(`/cainfun-api/anime/request_play_url?key=${ka.key}&auth=${ka.auth}`);
+            return (res && res.play_line && res.play_line.url) ? String(res.play_line.url) : '';
+        };
+
+        // 优先直接请求目标线路，命中 m3u8 即返回，避免每次播放额外拉取一次 route 接口
+        if (!isNaN(initLs)) {
+            const url = await tryRequestLine(initLs);
+            if (isGoodPlayUrl(url)) return { parse: 0, url };
+            if (url) fallbackUrl = url;
+        }
+
+        // 仅在首选线路未拿到有效 m3u8 时，惰性拉取 route 候选线路依次兜底
+        const candidates = [];
         try {
             const routes = toArr(await resdata(`/cainfun-api/video/route/${vid}`));
             routes.forEach(r => {
                 const ls = Number(r && r.live_source);
-                if (!isNaN(ls) && !candidates.includes(ls)) candidates.push(ls);
+                if (!isNaN(ls) && ls !== initLs && !candidates.includes(ls)) candidates.push(ls);
             });
         } catch {}
 
-        let fallbackUrl = '';
         for (const tryLs of candidates) {
-            const ka = genPlayKey(vid, sort, tryLs);
-            const res = await resdata(`/cainfun-api/anime/request_play_url?key=${ka.key}&auth=${ka.auth}`);
-            const url = (res && res.play_line && res.play_line.url) ? String(res.play_line.url) : '';
+            const url = await tryRequestLine(tryLs);
             if (url) {
                 if (isGoodPlayUrl(url)) return { parse: 0, url };
                 if (!fallbackUrl) fallbackUrl = url;

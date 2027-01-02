@@ -109,6 +109,8 @@ const KINDS = [
   ["short_drama", "短剧"],
   ["anime", "动漫"],
   ["variety", "综艺"],
+  ["documentary", "纪录片"],
+  ["sports", "体育"],
 ];
 const WINDOWS = [
   ["day", "日榜"],
@@ -116,7 +118,17 @@ const WINDOWS = [
   ["month", "月榜"],
   ["total", "总榜"],
 ];
+const AREAS = ["中国大陆", "香港", "台湾", "美国", "韩国", "日本", "英国", "泰国", "印度"];
 const PAGE_LIMIT = 20;
+
+const HAS_ENV_PROXY = Boolean(
+  process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    process.env.HTTP_PROXY ||
+    process.env.http_proxy ||
+    process.env.ALL_PROXY ||
+    process.env.all_proxy
+);
 
 // ==================== 运行时状态 ====================
 const runtime = {
@@ -126,6 +138,7 @@ const runtime = {
   ua: DEFAULT_UA,
   account: "",
   password: "",
+  preferDirect: true,
   hostStates: new Map(),
 };
 
@@ -165,6 +178,22 @@ function parseJsonObject(raw) {
     return null;
   }
 }
+function decodeExtendQuery(query = {}) {
+  if (query.extend) {
+    const direct = parseJsonObject(query.extend);
+    if (direct) return direct;
+  }
+  if (query.ext) {
+    const plain = parseJsonObject(query.ext);
+    if (plain) return plain;
+    try {
+      const decoded = Buffer.from(String(query.ext), "base64").toString("utf8");
+      const parsed = parseJsonObject(decoded);
+      if (parsed) return parsed;
+    } catch {}
+  }
+  return {};
+}
 function looksLikeHtml(contentType, rawBody) {
   const ct = String(contentType || "").toLowerCase();
   if (ct.includes("text/html") || ct.includes("application/xhtml")) return true;
@@ -200,6 +229,7 @@ function getHostState(host) {
       consecutiveFailures: 0,
       cooldownUntil: 0,
       lastError: "",
+      useEnvProxy: !runtime.preferDirect && HAS_ENV_PROXY,
     };
     runtime.hostStates.set(host, state);
   }
@@ -367,42 +397,73 @@ async function apiRequest(method, path, search = "", data, opts = {}) {
       break;
     }
     const url = `${host}${path}${search}`;
-    const timeout = Math.min(REQUEST_TIMEOUT_MS, remaining);
-    try {
-      const headers = buildHeaders(method, path, search, host);
-      const options = {
-        headers,
-        timeout,
-        responseType: "text",
-        transformResponse: [(d) => d],
-        validateStatus: () => true,
-      };
-      const response =
-        method === "GET"
-          ? await _http.get(url, options)
-          : await _http.post(url, data, {
-              ...options,
-              headers: { ...headers, "Content-Type": "application/json" },
-            });
-      const check = classifyHttpResponse(response);
-      if (check.retryHost) {
-        recordHostFailure(host, check.error);
-        errors.push(`${hostNameOf(host)}: ${check.error}`);
-        if (i + 1 < candidates.length) {
-          log("🔁", "切换域名", hostNameOf(host), "→", hostNameOf(candidates[i + 1]), check.error);
+    const hostState = getHostState(host);
+    const modesToTry = HAS_ENV_PROXY
+      ? [hostState.useEnvProxy, !hostState.useEnvProxy]
+      : [false];
+
+    let lastFailureReason = "";
+    for (let mIdx = 0; mIdx < modesToTry.length; mIdx++) {
+      const useEnvProxy = modesToTry[mIdx];
+      const remainingNow = TOTAL_BUDGET_MS - (Date.now() - startedAt);
+      if (remainingNow < 800) {
+        lastFailureReason = "请求总预算耗尽";
+        break;
+      }
+      const timeout = Math.min(REQUEST_TIMEOUT_MS, remainingNow);
+      try {
+        const headers = buildHeaders(method, path, search, host);
+        const options = {
+          headers,
+          timeout,
+          proxy: useEnvProxy ? undefined : false,
+          responseType: "text",
+          transformResponse: [(d) => d],
+          validateStatus: () => true,
+        };
+        const response =
+          method === "GET"
+            ? await _http.get(url, options)
+            : await _http.post(url, data, {
+                ...options,
+                headers: { ...headers, "Content-Type": "application/json" },
+              });
+        const check = classifyHttpResponse(response);
+        if (check.retryHost) {
+          lastFailureReason = check.error;
+          if (mIdx + 1 < modesToTry.length) {
+            log(
+              "🔀",
+              useEnvProxy ? "代理受限切直连" : "直连受限切代理",
+              hostNameOf(host),
+              check.error
+            );
+            continue;
+          }
+          break;
         }
-        continue;
+        hostState.useEnvProxy = useEnvProxy;
+        captureCookies(response, host);
+        recordHostSuccess(host);
+        return { data: check.data, status: check.status, host };
+      } catch (e) {
+        lastFailureReason = text(e?.code || e?.message, "网络请求失败");
+        if (mIdx + 1 < modesToTry.length) {
+          log(
+            "🔀",
+            useEnvProxy ? "代理异常切直连" : "直连异常切代理",
+            hostNameOf(host),
+            lastFailureReason
+          );
+          continue;
+        }
       }
-      captureCookies(response, host);
-      recordHostSuccess(host);
-      return { data: check.data, status: check.status, host };
-    } catch (e) {
-      const reason = text(e?.code || e?.message, "网络请求失败");
-      recordHostFailure(host, reason);
-      errors.push(`${hostNameOf(host)}: ${reason}`);
-      if (i + 1 < candidates.length) {
-        log("🔁", "切换域名", hostNameOf(host), "→", hostNameOf(candidates[i + 1]), reason);
-      }
+    }
+
+    recordHostFailure(host, lastFailureReason || "请求失败");
+    errors.push(`${hostNameOf(host)}: ${lastFailureReason || "请求失败"}`);
+    if (i + 1 < candidates.length) {
+      log("🔁", "切换域名", hostNameOf(host), "→", hostNameOf(candidates[i + 1]), lastFailureReason);
     }
   }
 
@@ -441,6 +502,7 @@ async function login(host) {
 async function anonymousLogin(host) {
   if (!host) return false;
   try {
+    const hostState = getHostState(host);
     const headers = {
       ...buildHeaders("POST", "/v1/users/anonymous", "", host),
       "Content-Type": "application/json",
@@ -451,6 +513,7 @@ async function anonymousLogin(host) {
       {
         headers,
         timeout: REQUEST_TIMEOUT_MS,
+        proxy: hostState.useEnvProxy ? undefined : false,
         responseType: "text",
         transformResponse: [(d) => d],
         validateStatus: () => true,
@@ -525,15 +588,38 @@ function parseCard(card = {}) {
 
 function buildHomeClassesAndFilters() {
   const classes = KINDS.map(([type_id, type_name]) => ({ type_id, type_name }));
+  const currentYear = new Date().getFullYear();
+  const yearOptions = [
+    { n: "全部", v: "" },
+    ...Array.from({ length: Math.max(10, currentYear - 1999) }, (_, idx) => {
+      const y = String(currentYear - idx);
+      return { n: y, v: y };
+    }),
+  ];
+  const areaOptions = [
+    { n: "全部", v: "" },
+    ...AREAS.map((a) => ({ n: a, v: a })),
+  ];
+  const commonFilters = [
+    {
+      key: "window",
+      name: "榜单",
+      value: WINDOWS.map(([v, n]) => ({ n, v })),
+    },
+    {
+      key: "area",
+      name: "地区",
+      value: areaOptions,
+    },
+    {
+      key: "year",
+      name: "年份",
+      value: yearOptions,
+    },
+  ];
   const filters = {};
   for (const [tid] of KINDS) {
-    filters[tid] = [
-      {
-        key: "window",
-        name: "榜单",
-        value: WINDOWS.map(([v, n]) => ({ n, v })),
-      },
-    ];
+    filters[tid] = commonFilters;
   }
   return { classes, filters };
 }
@@ -572,6 +658,8 @@ async function _category(tid, pg, extend) {
     limit: String(PAGE_LIMIT),
   });
   if (kind && kind !== "all") params.set("kind", kind);
+  if (text(ext.year)) params.set("year", text(ext.year));
+  if (text(ext.area)) params.set("area", text(ext.area));
   try {
     const res = await apiGet("/v1/browse/catalog", `?${params.toString()}`);
     const list = listOf(res.data?.cards).map(parseCard);
@@ -814,8 +902,10 @@ async function _search(wd, pg, quick) {
     });
     const res = await apiGet("/v1/browse/catalog", `?${params.toString()}`);
     const list = listOf(res.data?.cards).map(parseCard);
+    const hasMore = Boolean(res.data?.pagination?.has_more);
+    const pagecount = hasMore ? page + 1 : page;
     if (quick === "true" || quick === "1") list.length = Math.min(list.length, 10);
-    return { page, pagecount: 1, limit: PAGE_LIMIT, total: list.length, list };
+    return { page, pagecount, limit: PAGE_LIMIT, total: pagecount * PAGE_LIMIT, list };
   } catch (e) {
     log("❌", "搜索失败", e.message);
     return { page, pagecount: 1, limit: PAGE_LIMIT, total: 0, list: [], error: e.message };
@@ -849,6 +939,7 @@ module.exports = async (app, opt) => {
   runtime.password = "";
 
   const ext = opt && opt.ext ? opt.ext : {};
+  runtime.preferDirect = ext.useProxy === true ? false : true;
   const customSingle = normalizeHost(ext.host);
   const customList = parseHosts(ext.hosts);
   const customPool = uniqueHosts([
@@ -875,13 +966,7 @@ module.exports = async (app, opt) => {
       if (wd) return await _search(wd, pg || "1", quick);
       if (ac === "detail") {
         if (t) {
-          let extendObj = {};
-          if (extend) {
-            try {
-              extendObj = JSON.parse(extend);
-            } catch {}
-          }
-          return await _category(t, pg || "1", extendObj);
+          return await _category(t, pg || "1", decodeExtendQuery(req.query));
         }
         if (ids) {
           return await _detail(

@@ -82,7 +82,9 @@ function scanSources() {
       console.warn(`[跳过] ${fileName}`);
       continue;
     }
-    const text = buffer.toString('utf8');
+    const rawText = buffer.toString('utf8');
+    const text = rawText.includes('\r') ? rawText.replace(/\r\n?/g, '\n') : rawText;
+    const lfBuffer = rawText === text ? buffer : Buffer.from(text, 'utf8');
     const meta = extractMeta(text);
     const type = Number(meta.type || '3');
     if (!/^[a-z0-9_-]{2,32}$/.test(meta.key)) {
@@ -95,7 +97,7 @@ function scanSources() {
       throw new Error(`发现重复 meta.key：${meta.key}（文件 ${fileName}）`);
     }
     seenKeys.add(meta.key);
-    const revision = crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 16);
+    const revision = crypto.createHash('sha256').update(lfBuffer).digest('hex').slice(0, 16);
     sources.push({ key: meta.key, type, name: meta.name, filename: fileName, revision, format: meta.format });
   }
   return sources;
@@ -168,6 +170,14 @@ function createSandboxHeaders(init) {
 }
 
 function installFetchPolyfill() {
+  if (typeof globalThis.AbortSignal === 'function' && typeof globalThis.AbortSignal.timeout !== 'function') {
+    globalThis.AbortSignal.timeout = (ms) => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(new Error('The operation was aborted due to timeout')), ms);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      return ctrl.signal;
+    };
+  }
   if (typeof globalThis.Headers !== 'function') {
     globalThis.Headers = function Headers(init) {
       return createSandboxHeaders(init);
@@ -495,14 +505,25 @@ async function registerEntry(instance, item) {
 
     instance.register(async (sub) => {
       sub.post('/init', async () => ({}));
-      sub.post('/home', async () => await invokeT4({}));
+      sub.post('/home', async (req) => await invokeT4({ filter: req.body?.filter ?? false }));
       sub.post('/category', async (req) => {
         const body = req.body || {};
+        const filtersObj =
+          body.filters && typeof body.filters === 'object' && !Array.isArray(body.filters)
+            ? body.filters
+            : {};
+        const jsonStr = JSON.stringify(filtersObj);
+        const extB64 =
+          Object.keys(filtersObj).length > 0
+            ? Buffer.from(jsonStr, 'utf8').toString('base64')
+            : '';
         return await invokeT4({
           ac: 'detail',
           t: body.id !== undefined ? String(body.id) : '',
           pg: String(body.page || 1),
-          extend: JSON.stringify(body.filters || {}),
+          filter: body.filter ?? false,
+          extend: jsonStr,
+          ...(extB64 ? { ext: extB64 } : {}),
         });
       });
       sub.post('/detail', async (req) => {
@@ -515,6 +536,7 @@ async function registerEntry(instance, item) {
         return await invokeT4({
           flag: body.flag !== undefined ? String(body.flag) : '',
           play: body.id !== undefined ? String(body.id) : '',
+          parser: body.parser !== undefined ? String(body.parser) : '',
         });
       });
       sub.post('/search', async (req) => {
@@ -522,7 +544,7 @@ async function registerEntry(instance, item) {
         return await invokeT4({
           wd: body.wd !== undefined ? String(body.wd) : '',
           pg: String(body.page || 1),
-          quick: '',
+          quick: body.quick ? 'true' : '',
         });
       });
     }, { prefix });

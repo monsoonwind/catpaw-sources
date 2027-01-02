@@ -13,6 +13,7 @@ const DOMAIN_AAD = Buffer.from('license/domain-file-v1', 'utf8');
 const deviceId = crypto.randomBytes(16).toString('hex');
 let host = '';
 let session = null;
+let sessionPromise = null;
 let homeCache = null;
 let homeCacheTime = 0;
 
@@ -125,10 +126,14 @@ async function doInit() {
     return session;
 }
 
-async function getSession() {
+async function getSession(force = false) {
     const now = Math.floor(Date.now() / 1000);
-    if (session && (now - session.localTime) < (session.expiresIn - 60)) return session;
-    return await doInit();
+    if (!force && session && (now - session.localTime) < (session.expiresIn - 60)) return session;
+    if (sessionPromise) return await sessionPromise;
+    sessionPromise = doInit().finally(() => {
+        sessionPromise = null;
+    });
+    return await sessionPromise;
 }
 
 function decryptPayload(b64, bodyKey) {
@@ -202,7 +207,7 @@ async function minoRequest(path, params = {}, method = 'GET', isRetry = false) {
         resp.data = JSON.parse(decryptPayload(resp.data.payload, s.bodyKey));
     }
     if (resp.code >= 4600 && resp.code <= 4609 && !isRetry) {
-        await doInit();
+        await getSession(true);
         return await minoRequest(path, params, method, true);
     }
     if (resp.code !== 1) throw new Error(`MINO API ${resp.code}: ${resp.msg || ''}`);
@@ -603,7 +608,7 @@ async function search(inReq) {
 }
 
 export default {
-    meta: { key: 'mino', name: '[优]MINO影视', type: 3 },
+    meta: { key: 'mino_plus', name: '[优]MINO影视', type: 3 },
     api: async (fastify) => {
         fastify.post('/init', init);
         fastify.post('/home', home);
