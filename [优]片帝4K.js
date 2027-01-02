@@ -6,9 +6,9 @@
  * 站点：懂片帝多域名 CloudFront 接入（默认排除已失效的 dongpian17.com）
  * 特性：
  *  - 内置多域名候选池 + 粘性主域名 + 失败熔断冷却 + 自动轮询故障转移
- *  - HMAC-SHA256 签名请求（x-ai-movie-* 头 + x-ai-movie-site-host）
+ *  - HMAC-SHA256 签名请求（x-ai-movie-* 头 + x-ai-movie-site-host），遇签名失效自动从前端 JS 动态抓取最新密钥
  *  - 按域名隔离的匿名登录（/v1/users/anonymous），支持扩展账号/密码登录
- *  - 首页分类 + 榜单筛选（日榜/周榜/月榜/总榜）
+ *  - 首页分类 + 追剧表（/v1/watch-calendar）+ 排序/榜单/地区/年份全量筛选
  *  - 详情多线路：官方线路优先、4K 线路置顶
  *  - 播放：token 线路解析 / resolve-line 兜底
  *  - 扩展参数（opt.ext）：
@@ -89,7 +89,7 @@ const DEFAULT_HOST = DEFAULT_HOSTS[0];
 const DEFAULT_NAME = "片帝4K";
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
-const SIGN_KEY =
+const DEFAULT_SIGN_KEY =
   "8b9a908a05eac640e1ee06f52acaa741bfe4ba9e004eeffdbeb635e532e06666";
 const BUILD_VERSION =
   "dongpiandi-v2026.12.30.1-fca53a41b-fca53a41b6be-web";
@@ -101,9 +101,11 @@ const MAX_RETRY_HOSTS = 3;
 const FAILURE_THRESHOLD = 2;
 const COOLDOWN_BASE_MS = 60 * 1000;
 const COOLDOWN_MAX_MS = 5 * 60 * 1000;
+const SIGN_KEY_REFRESH_COOLDOWN_MS = 15 * 1000;
 
 const KINDS = [
   ["all", "全部"],
+  ["calendar", "追剧表"],
   ["movie", "电影"],
   ["series", "剧集"],
   ["short_drama", "短剧"],
@@ -112,12 +114,36 @@ const KINDS = [
   ["documentary", "纪录片"],
   ["sports", "体育"],
 ];
+const SORTS = [
+  ["trending", "热播榜"],
+  ["heat_desc", "最热"],
+  ["updated_desc", "最新更新"],
+  ["year_desc", "按年份"],
+];
 const WINDOWS = [
   ["day", "日榜"],
   ["week", "周榜"],
   ["month", "月榜"],
   ["total", "总榜"],
 ];
+const CALENDAR_DAYS = [
+  ["", "今天"],
+  ["1", "周一"],
+  ["2", "周二"],
+  ["3", "周三"],
+  ["4", "周四"],
+  ["5", "周五"],
+  ["6", "周六"],
+  ["7", "周日"],
+];
+const CALENDAR_KINDS = [
+  ["all", "全部"],
+  ["series", "剧集"],
+  ["anime", "动漫"],
+  ["movie", "电影"],
+  ["variety", "综艺"],
+];
+const CALENDAR_GROUP_ORDER = ["series", "anime", "movie", "variety"];
 const AREAS = ["中国大陆", "香港", "台湾", "美国", "韩国", "日本", "英国", "泰国", "印度"];
 const PAGE_LIMIT = 20;
 
@@ -136,6 +162,9 @@ const runtime = {
   activeHost: DEFAULT_HOST,
   name: DEFAULT_NAME,
   ua: DEFAULT_UA,
+  signKey: DEFAULT_SIGN_KEY,
+  signKeyRefreshedAt: 0,
+  signKeyPromise: null,
   account: "",
   password: "",
   preferDirect: true,
@@ -319,11 +348,75 @@ function captureCookies(response, host) {
 }
 
 // ==================== 签名请求与故障转移 ====================
+function isSignatureError(status, data) {
+  if (status !== 401 || !isPlainObject(data)) return false;
+  const code = text(data.code || data.error?.code).toLowerCase();
+  const msg = text(data.message || data.error?.message).toLowerCase();
+  return code === "invalid_request_signature" || msg.includes("signature");
+}
+
+async function fetchTextAsset(url, useEnvProxy, timeout = REQUEST_TIMEOUT_MS) {
+  const response = await _http.get(url, {
+    headers: { "User-Agent": runtime.ua, Accept: "*/*" },
+    timeout,
+    proxy: useEnvProxy ? undefined : false,
+    responseType: "text",
+    transformResponse: [(d) => d],
+    validateStatus: () => true,
+  });
+  if (response?.status >= 200 && response?.status < 300) {
+    return typeof response.data === "string" ? response.data : "";
+  }
+  return "";
+}
+
+async function refreshSignKey(host, useEnvProxy) {
+  if (runtime.signKeyPromise) return await runtime.signKeyPromise;
+  if (Date.now() - runtime.signKeyRefreshedAt < SIGN_KEY_REFRESH_COOLDOWN_MS) {
+    return runtime.signKey;
+  }
+  const targetHost = host || runtime.activeHost || DEFAULT_HOST;
+  runtime.signKeyPromise = (async () => {
+    try {
+      const html = await fetchTextAsset(`${targetHost}/`, useEnvProxy);
+      if (!html) return "";
+      const assets = [
+        ...new Set([...html.matchAll(/\/assets\/([\w.-]+\.js)/g)].map((m) => `/assets/${m[1]}`)),
+      ].sort(
+        (a, b) =>
+          Number(b.includes("transport") || b.includes("index")) -
+          Number(a.includes("transport") || a.includes("index"))
+      );
+      for (const assetPath of assets.slice(0, 12)) {
+        const js = await fetchTextAsset(`${targetHost}${assetPath}`, useEnvProxy);
+        if (!js || !js.includes("x-ai-movie-signature")) continue;
+        const candidates = [
+          ...new Set([...js.matchAll(/["'`]([0-9a-f]{64})["'`]/gi)].map((m) => m[1])),
+        ];
+        if (candidates.length >= 1) {
+          runtime.signKey = candidates[0];
+          runtime.signKeyRefreshedAt = Date.now();
+          log("🔑", "动态刷新签名密钥成功", hostNameOf(targetHost), assetPath);
+          return runtime.signKey;
+        }
+      }
+      log("⚠️", "未在前端脚本中找到签名密钥", hostNameOf(targetHost));
+      return "";
+    } catch (e) {
+      log("⚠️", "动态刷新签名密钥失败", hostNameOf(targetHost), e.message);
+      return "";
+    } finally {
+      runtime.signKeyPromise = null;
+    }
+  })();
+  return await runtime.signKeyPromise;
+}
+
 function buildHeaders(method, path, search = "", host = DEFAULT_HOST) {
   const timestamp = String(Date.now());
   const nonce = randomBytes(16).toString("hex");
   const message = `${method}\n${path}${search}\n${timestamp}\n${nonce}`;
-  const signature = createHmac("sha256", Buffer.from(SIGN_KEY, "utf8"))
+  const signature = createHmac("sha256", Buffer.from(runtime.signKey || DEFAULT_SIGN_KEY, "utf8"))
     .update(message)
     .digest("hex");
   const headers = {
@@ -444,6 +537,17 @@ async function apiRequest(method, path, search = "", data, opts = {}) {
         }
         hostState.useEnvProxy = useEnvProxy;
         captureCookies(response, host);
+        if (!opts.retriedSign && isSignatureError(check.status, check.data)) {
+          const prevKey = runtime.signKey;
+          const refreshed = await refreshSignKey(host, useEnvProxy);
+          if (refreshed && (refreshed !== prevKey || prevKey !== DEFAULT_SIGN_KEY)) {
+            return await apiRequest(method, path, search, data, {
+              ...opts,
+              preferredHost: host,
+              retriedSign: true,
+            });
+          }
+        }
         recordHostSuccess(host);
         return { data: check.data, status: check.status, host };
       } catch (e) {
@@ -499,7 +603,7 @@ async function login(host) {
   }
 }
 
-async function anonymousLogin(host) {
+async function anonymousLogin(host, retriedSign = false) {
   if (!host) return false;
   try {
     const hostState = getHostState(host);
@@ -528,6 +632,14 @@ async function anonymousLogin(host) {
       return state.loggedIn;
     }
     const rawBody = formatResponseText(response?.data);
+    const parsed = parseJsonObject(rawBody);
+    if (!retriedSign && isSignatureError(status, parsed)) {
+      const prevKey = runtime.signKey;
+      const refreshed = await refreshSignKey(host, hostState.useEnvProxy);
+      if (refreshed && (refreshed !== prevKey || prevKey !== DEFAULT_SIGN_KEY)) {
+        return await anonymousLogin(host, true);
+      }
+    }
     const reason =
       status === 403 && isCloudFrontGeoBlock(rawBody)
         ? "HTTP 403 (可能是代理出口被 CloudFront 地区限制)"
@@ -574,15 +686,15 @@ function shortLineName(label) {
 
 function parseCard(card = {}) {
   return {
-    vod_id: text(card.id),
+    vod_id: text(card.variant_id || card.selected_variant_id || card.default_variant_id || card.id),
     vod_name: text(card.title || card.normalized_title),
-    vod_pic: text(card.poster_url || card.backdrop_url),
-    vod_remarks: text(card.remarks),
+    vod_pic: text(card.poster_url || card.backdrop_url || card.carousel_url),
+    vod_remarks: text(card.latest_episode_label || card.remarks || card.episode_progress_text),
     vod_year: text(card.year),
     vod_area: text(card.area),
     vod_director: listOf(card.directors).join("、"),
     vod_actor: listOf(card.actors).join("、"),
-    vod_content: text(card.content || card.description || card.blurb),
+    vod_content: text(card.content || card.description || card.blurb || card.summary),
   };
 }
 
@@ -602,6 +714,11 @@ function buildHomeClassesAndFilters() {
   ];
   const commonFilters = [
     {
+      key: "sort",
+      name: "排序",
+      value: SORTS.map(([v, n]) => ({ n, v })),
+    },
+    {
       key: "window",
       name: "榜单",
       value: WINDOWS.map(([v, n]) => ({ n, v })),
@@ -617,9 +734,21 @@ function buildHomeClassesAndFilters() {
       value: yearOptions,
     },
   ];
+  const calendarFilters = [
+    {
+      key: "day",
+      name: "星期",
+      value: CALENDAR_DAYS.map(([v, n]) => ({ n, v })),
+    },
+    {
+      key: "kind",
+      name: "频道",
+      value: CALENDAR_KINDS.map(([v, n]) => ({ n, v })),
+    },
+  ];
   const filters = {};
   for (const [tid] of KINDS) {
-    filters[tid] = commonFilters;
+    filters[tid] = tid === "calendar" ? calendarFilters : commonFilters;
   }
   return { classes, filters };
 }
@@ -646,17 +775,83 @@ async function _home() {
   }
 }
 
-// ==================== 分类 ====================
+// ==================== 分类与追剧表 ====================
+function beijingWeekday() {
+  const day = new Date(Date.now() + 8 * 60 * 60 * 1000).getUTCDay();
+  return day === 0 ? 7 : day;
+}
+
+async function _categoryCalendar(page, ext) {
+  if (page > 1) {
+    return { page, pagecount: 1, limit: 50, total: 0, list: [] };
+  }
+  const parsedDay = parseInt(text(ext.day), 10);
+  const weekday = parsedDay >= 1 && parsedDay <= 7 ? parsedDay : beijingWeekday();
+  const rawKind = text(ext.kind, "all");
+  const calKind = CALENDAR_GROUP_ORDER.includes(rawKind) ? rawKind : "all";
+  const params = new URLSearchParams({
+    week: "current",
+    sort: "heat",
+    kind: calKind,
+  });
+  if (calKind !== "all") {
+    params.set("weekday", String(weekday));
+    params.set("limit", "50");
+  }
+  try {
+    const res = await apiGet("/v1/watch-calendar", `?${params.toString()}`);
+    const days = listOf(res.data?.days);
+    const dayObj = days.find((d) => Number(d?.weekday) === weekday) || days[0];
+    const groups = dayObj?.groups || {};
+    const rawCards =
+      calKind === "all"
+        ? CALENDAR_GROUP_ORDER.flatMap((k) => listOf(groups[k]?.preview))
+        : listOf(groups[calKind]?.preview);
+
+    // 补全同片不同版本偶发缺失的封面图
+    for (const item of rawCards) {
+      if (item?.poster_url || !item?.title || !item?.year) continue;
+      const sibling = rawCards.find(
+        (c) =>
+          c?.poster_url &&
+          c.title === item.title &&
+          c.year === item.year &&
+          c.content_kind === item.content_kind
+      );
+      if (sibling) item.poster_url = sibling.poster_url;
+    }
+
+    const seen = new Set();
+    const list = [];
+    for (const rawCard of rawCards) {
+      const vod = parseCard(rawCard);
+      if (!vod.vod_id || seen.has(vod.vod_id)) continue;
+      seen.add(vod.vod_id);
+      list.push(vod);
+    }
+    return { page: 1, pagecount: 1, limit: list.length || 50, total: list.length, list };
+  } catch (e) {
+    log("❌", "追剧表失败", e.message);
+    return { page: 1, pagecount: 1, limit: 50, total: 0, list: [], error: e.message };
+  }
+}
+
 async function _category(tid, pg, extend) {
   const page = pageOf(pg);
   const kind = text(tid || "all");
   const ext = extend && typeof extend === "object" ? extend : {};
+  if (kind === "calendar") {
+    return await _categoryCalendar(page, ext);
+  }
+  const sort = text(ext.sort, "trending");
   const params = new URLSearchParams({
-    sort: "trending",
-    window: text(ext.window, "day"),
+    sort,
     page: String(page),
     limit: String(PAGE_LIMIT),
   });
+  if (sort === "trending") {
+    params.set("window", text(ext.window, "day"));
+  }
   if (kind && kind !== "all") params.set("kind", kind);
   if (text(ext.year)) params.set("year", text(ext.year));
   if (text(ext.area)) params.set("area", text(ext.area));
@@ -935,11 +1130,15 @@ module.exports = async (app, opt) => {
 
   // 初始化运行时配置与按域名状态
   runtime.hostStates = new Map();
+  runtime.signKey = DEFAULT_SIGN_KEY;
+  runtime.signKeyRefreshedAt = 0;
+  runtime.signKeyPromise = null;
   runtime.account = "";
   runtime.password = "";
 
   const ext = opt && opt.ext ? opt.ext : {};
   runtime.preferDirect = ext.useProxy === true ? false : true;
+  if (ext.signKey) runtime.signKey = text(ext.signKey, DEFAULT_SIGN_KEY);
   const customSingle = normalizeHost(ext.host);
   const customList = parseHosts(ext.hosts);
   const customPool = uniqueHosts([
