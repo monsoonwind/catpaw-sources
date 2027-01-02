@@ -1,0 +1,65 @@
+[
+  {
+    "key": "cycity",
+    "type": 3,
+    "name": "[漫]次元城",
+    "filename": "[漫]次元城.js",
+    "revision": "483fadbe8a7a41f3"
+  },
+  {
+    "key": "lmm",
+    "type": 3,
+    "name": "[漫]路漫漫",
+    "filename": "[漫]路漫漫.js",
+    "revision": "57e91bed7b10bd75"
+  },
+  {
+    "key": "xifan_next",
+    "type": 3,
+    "name": "[漫]稀饭Next",
+    "filename": "[漫]稀饭Next.js",
+    "revision": "91b9ef5d6f48c8df"
+  },
+  {
+    "key": "xiangsu",
+    "type": 3,
+    "name": "[漫]像宿动漫",
+    "filename": "[漫]像宿动漫.js",
+    "revision": "0eb30da7292c0e9d"
+  },
+  {
+    "key": "cainfun",
+    "type": 3,
+    "name": "[漫]CainFun",
+    "filename": "[漫]CainFun.js",
+    "revision": "7ce91959163e6dba"
+  },
+  {
+    "key": "hetun4kk",
+    "type": 4,
+    "name": "[优]河豚4K",
+    "filename": "[优]河豚4K.js",
+    "revision": "6a16beee17c1b491"
+  },
+  {
+    "key": "pd4k",
+    "type": 4,
+    "name": "[优]片帝4K",
+    "filename": "[优]片帝4K.js",
+    "revision": "e32b4a8311829d19"
+  },
+  {
+    "key": "weilai4k",
+    "type": 4,
+    "name": "[优]未来4K",
+    "filename": "[优]未来4K.js",
+    "revision": "8ab6d59f6e9fbadc"
+  },
+  {
+    "key": "mino_plus",
+    "type": 3,
+    "name": "[优]MINO影视",
+    "filename": "[优]MINO影视.js",
+    "revision": "fe7ce1fffe0696d4"
+  }
+]
